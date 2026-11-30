@@ -292,10 +292,23 @@ def save_state(state):
     os.replace(tmp, STATE_PATH)
 
 
+def future_limit():
+    """Items dated after this are bad records (9999-12-31, next month), not news."""
+    return datetime.now(timezone.utc) + FUTURE_TOLERANCE
+
+
 def cached_newest_start(entry):
-    """When the cached newest item was created (start of its day for a date), or None."""
+    """When the cached newest item was created (start of its day for a date), or None.
+
+    A cached newest dated in the future is ignored. Older caches can hold one
+    (a 9999-12-31 record), and trusting it would make every real item in that
+    feed look "older than the newest" and never be announced.
+    """
     newest = (entry or {}).get("newest") or {}
-    return parse_time(newest.get("created_at"))[0]
+    start = parse_time(newest.get("created_at"))[0]
+    if start and start > future_limit():
+        return None
+    return start
 
 
 def remember(state, feed_key, items):
@@ -310,9 +323,13 @@ def remember(state, feed_key, items):
 
     # The API lists newest first, so walk the list backwards: on a tie (items
     # sharing a date) the one listed first wins.
+    # Future-dated records are never made the newest (see cached_newest_start).
     current = cached_newest_start(entry)
+    limit = future_limit()
     for item in reversed(items):
         start = item_time(item)[0]
+        if start and start > limit:
+            continue
         if item_id(item) and start and (current is None or start >= current):
             current = start
             entry["newest"] = {
