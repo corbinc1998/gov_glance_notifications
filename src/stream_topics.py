@@ -46,13 +46,21 @@ BRANCH_RULES = [
         "press secretary", "cabinet", "department of", "secretary of",
         "administration", "administrator", "agency", "bureau", "office of",
         "commission", "federal reserve", "pentagon", "nasa", "fema", "cdc", "fda",
-        "nih", "epa", "noaa", "faa", "fbi", "cisa", "usda", "governor", "mayor",
+        "nih", "epa", "noaa", "faa", "fbi", "cisa", "usda", "geological survey",
+        "usgs", "governor", "mayor",
     ]),
 ]
 
 # Which topic. Specific committee and agency names come first.
 TOPIC_RULES = [
     ("Cyber", ["cybersecurity", "cyber", "cisa"]),
+    # Agencies whose names would otherwise match a broader rule further down
+    # ("International Space Station" is not Foreign Affairs).
+    ("Science & Tech", [
+        "nasa", "national aeronautics and space administration",
+        "international space station", "national science foundation",
+    ]),
+    ("Environment", ["geological survey", "usgs", "volcano", "earthquake"]),
     ("Defense", [
         "armed services", "defense", "pentagon", "military", "army", "navy",
         "air force", "marine corps", "space force", "veterans", "national guard",

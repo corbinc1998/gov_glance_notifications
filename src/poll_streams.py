@@ -14,7 +14,9 @@ government, channel and stream names. "Senate Armed Services Committee" is
 Legislative and Defense, so the push goes to everyone following either (one
 push per phone, through an FCM condition). Streams that match neither are
 skipped. Continuous (24/7) streams are skipped too: they are always live, so
-"went live" means nothing for them.
+"went live" means nothing for them. That covers streams the API flags as
+continuous, plus webcams it doesn't ("[V2cam] Kilauea volcano") and anything
+live for 12 hours or more (is_continuous).
 
 The push:
 
@@ -50,6 +52,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
@@ -78,6 +81,8 @@ STREAMS_LIMIT = 100        # live streams asked for; the endpoint doesn't page
 REQUEST_TIMEOUT = 20       # seconds
 TITLE_MAX = 110            # characters in the title before "..."
 BODY_MAX = 160             # characters of the stream title before "..."
+CONTINUOUS_MINUTES = 12 * 60     # live this long: a 24/7 feed, not an event
+WEBCAM_TITLE = re.compile(r"\[[^\]]*cam\]|\bwebcam\b|\blive ?cam\b|\blive (?:high-definition |hd )?views\b", re.IGNORECASE)
 FORGET_AFTER = timedelta(hours=2)  # how long an announced stream is remembered after it stops showing as live
 
 
@@ -90,6 +95,16 @@ def fetch_live_streams():
     section = (data or {}).get("live") or {}
     rows = section.get("results") if isinstance(section, dict) else None
     return [row for row in (rows or []) if isinstance(row, dict) and row.get("video_id")]
+
+
+def is_continuous(stream):
+    """A 24/7 feed rather than an event: flagged by the API, a webcam, or live for 12+ hours."""
+    if stream.get("continuous"):
+        return True
+    if WEBCAM_TITLE.search(str(stream.get("title") or "")):
+        return True
+    minutes = stream.get("live_minutes")
+    return isinstance(minutes, (int, float)) and minutes >= CONTINUOUS_MINUTES
 
 
 def load_state():
@@ -182,7 +197,7 @@ def main():
     if args.list:
         for stream in fetch_live_streams():
             groups = classify(stream)
-            flag = " (continuous)" if stream.get("continuous") else ""
+            flag = " (continuous, skipped)" if is_continuous(stream) else ""
             print(f"{str(groups['branch'] or '-'):<12} {str(groups['topic'] or '-'):<16} "
                   f"{(government_name(stream) or '?')[:40]:<40} {clip(stream.get('title'), 70)}{flag}")
         return 0
@@ -236,7 +251,7 @@ def main():
         if video_id in state["live"]:
             counts["already"] += 1  # still live and already announced: don't fire again
             continue
-        if stream.get("continuous"):
+        if is_continuous(stream):
             counts["skipped"] += 1
             continue
         groups = classify(stream)
