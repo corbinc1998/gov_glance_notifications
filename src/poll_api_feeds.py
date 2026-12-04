@@ -14,26 +14,45 @@ still is: feeds such as the Federal Register publish dated tomorrow, and many
 feeds give only a date, so a strict "not older than newest" rule held back
 every item dated today once one dated tomorrow had been cached.
 
-Each topic with new items gets one push on its FCM topic ("ExecutiveNews",
-"CanadaJusticeNews", ...). In testing (no --live) everything goes as ONE
-combined push to the test topic: "New in Executive, Justice and Legislative:
-12 new items".
+Each topic with new items gets one push on its FCM topic ("v2-ExecutiveNews",
+"v2-CanadaJusticeNews", ...), titled with the topic and its newest headline:
+
+    Judicial: 26-6236 - Chillicothe Manor I, LLC v. Venneman
+    District Court, Southern District of Ohio
+    +3 more updates
+
+Topics take turns (--live only), so a phone gets at most one topic push per
+run, in two rotations:
+
+    branches  one per hour, in turn: Legislative, Executive, Judicial, repeat.
+              Each branch sends at most every 3 hours.
+    topics    every other topic, one per 30-minute run, in turn (TOPIC_ORDER).
+
+A topic's new items wait for its turn: they stay out of the cache until its
+push goes out, then all go in one push. --all-topics skips the rotation, and
+--only-topic, --since-hours and --token always do (testing).
+
+In testing (no --live) everything goes as ONE combined push to the test topic.
+
+Live streams are pushed separately, by poll_streams.py.
 
     python poll_api_feeds.py --probe                   # check one feed request
     python poll_api_feeds.py --dry-run                 # show what would be sent; change nothing
     python poll_api_feeds.py                           # testing: one combined push to the test topic
     python poll_api_feeds.py --only-topic Executive    # one topic only
     python poll_api_feeds.py --since-hours 24          # treat the last day's items as new (testing)
-    python poll_api_feeds.py --live                    # real users
+    python poll_api_feeds.py --live                    # real users, in turn (see above)
+    python poll_api_feeds.py --live --all-topics       # real users, every topic with news now
     python poll_api_feeds.py --show-cache              # print each feed's cached newest item
     python poll_api_feeds.py --since-hours 24 --token <FCM token>
                                                        # the live pushes, one per topic, sent to
                                                        # one phone only; saves nothing
 
 The first run for each feed only fills the cache, so existing items are never
-announced. Run it hourly from cron once it works:
+announced. Run it every 30 minutes from cron, on the hour and half hour (the rotation
+counts in clock hours and half hours):
 
-    0 * * * * cd /path/to/src && ../env/bin/python poll_api_feeds.py --live >> poll.log 2>&1
+    */30 * * * * cd /path/to/src && ../env/bin/python poll_api_feeds.py --live >> poll.log 2>&1
 
 Feed list: notification-feeds.json, made by export-notification-feeds.mjs from
 the app's feedsConfig.js.
@@ -93,16 +112,21 @@ LATE_GRACE = timedelta(days=1)          # how far behind the cached newest an it
 REQUEST_TIMEOUT = 20       # seconds
 WORKERS = 8                # feeds fetched at once
 
-# Messages lead with the news itself, never a topic name. The newest headline
-# is the title; the body has the next distinct headline and how many more:
+# Messages are titled "<Topic>: <newest headline>". The body is that item's
+# source, and how many more items the push covers:
 #
-#     HR. 2347 - Bipartisan American Affordability and Jobs Act of 2026
-#     Also new: SRES. 965 - Congratulating the Milwaukee Brewers...
+#     Legislative: HR. 2347 - Bipartisan American Affordability and Jobs Act
+#     Bills
 #     +10 more updates
-#
-# A single item: its headline as the title, its source as the body.
 TITLE_MAX = 110            # characters in the title before "..."
-HEADLINE_MAX = 100         # characters of the second headline before "..."
+
+# Turns (see the module docstring). Labels as in notification-feeds.json.
+# Topics missing from the feed list are left out of the rotation.
+BRANCH_ORDER = ["Legislative", "Executive", "Judicial"]
+TOPIC_ORDER = [
+    "Defense", "Economy", "Health", "Environment", "Infrastructure", "Justice",
+    "Foreign Affairs", "Science & Tech", "Regulations", "Elections", "Spending", "Cyber",
+]
 PREVIEW_COUNT = 3          # posts embedded for the app's notification bubbles
 PREVIEW_FIELDS = ("title", "table_id", "table_source_name", "country_schema", "collection_name")
 
@@ -198,9 +222,12 @@ def fetch_feed(feed):
 # ---------------------------------------------------------------------------
 
 def humanize_name(name):
-    """Split run-together feed names ("BillsEnrolled" -> "Bills Enrolled")."""
+    """Split run-together feed names ("billsEnrolled" -> "Bills Enrolled")."""
     name = str(name or "").strip()
-    return name if " " in name else re.sub(r"([a-z])([A-Z])", r"\1 \2", name)
+    if " " in name:
+        return name
+    name = re.sub(r"([a-z])([A-Z])", r"\1 \2", name)
+    return name[:1].upper() + name[1:]
 
 
 def item_id(item):
@@ -358,50 +385,36 @@ def clip(text, limit):
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
 
-def distinct_headlines(rows, limit):
-    """The newest `limit` headlines, skipping repeats ("Arms Sales Notification" x9)."""
-    lines, seen = [], set()
-    for row in rows:
-        text = " ".join(str(row.get("title") or "").split())
-        if not text or text.lower() in seen:
-            continue
-        seen.add(text.lower())
-        lines.append(text)
-        if len(lines) == limit:
-            break
-    return lines
-
-
 def more_line(count):
     return f"+{count} more update{'s' if count != 1 else ''}"
 
 
-def headline_text(rows):
-    """(title, body) for a push covering `rows`, newest first."""
-    if len(rows) == 1:
-        row = rows[0]
-        return clip(row.get("title"), TITLE_MAX), row.get("collection_name") or "Gov Glance"
-    lead, *rest = distinct_headlines(rows, 2) or ["Gov Glance"]
-    lines = []
-    if rest:
-        lines.append(f"Also new: {clip(rest[0], HEADLINE_MAX)}")
-    extra = len(rows) - 1 - len(rest)
-    if extra > 0:
-        lines.append(more_line(extra))
-    return clip(lead, TITLE_MAX), "\n".join(lines)
+def headline_text(rows, label=None):
+    """(title, body) for a push covering `rows`, newest first.
+
+    Title: "<label>: <newest headline>" (the headline alone without a label).
+    Body: the newest item's source, then "+N more updates" for the rest.
+    """
+    lead = rows[0]
+    headline = " ".join(str(lead.get("title") or "").split()) or "Gov Glance"
+    title = clip(f"{label}: {headline}" if label else headline, TITLE_MAX)
+    lines = [lead.get("collection_name") or "Gov Glance"]
+    if len(rows) > 1:
+        lines.append(more_line(len(rows) - 1))
+    return title, "\n".join(lines)
 
 
 def preview_of(rows):
     return [{key: to_data_value(row.get(key)) for key in PREVIEW_FIELDS} for row in rows[:PREVIEW_COUNT]]
 
 
-def headline_message(rows, data, fcm_topic):
-    """A push led by headlines (headline_text), with up to 3 posts embedded.
+def headline_message(rows, data, fcm_topic, label=None):
+    """A push led by the newest headline (headline_text), with up to 3 posts embedded.
 
     Embedded posts are dropped one at a time if the message would exceed FCM's
-    4KB limit; the headlines in the body are unaffected.
+    4KB limit; the text is unaffected.
     """
-    title, body = headline_text(rows)
+    title, body = headline_text(rows, label)
     preview = preview_of(rows)
     while True:
         message = SendFcmMessage(
@@ -417,22 +430,21 @@ def headline_message(rows, data, fcm_topic):
 
 
 def build_topic_message(entry, fcm_topic):
-    """One topic's push, led by its newest headline.
+    """One topic's push: "<Topic>: <newest headline>".
 
-    A single item keeps the item payload (a tap opens that post); the topic
-    name only goes in the data, for the dashboard, never in the text.
+    A single item keeps the item payload (a tap opens that post).
     """
     rows = entry["rows"]
     if len(rows) == 1:
         message = build_message({"topic": entry["label"], "results": rows}, fcm_topic)
-        message.notification_title, message.body = headline_text(rows)
+        message.notification_title, message.body = headline_text(rows, entry["label"])
         # The app's dashboard bubble reads these instead of guessing from the
         # notification text.
         message.data["title"] = to_data_value(rows[0].get("title"))
         message.data["source"] = to_data_value(rows[0].get("collection_name"))
         return message
     data = {"type": "topic", "topic": entry["label"], "schema": rows[0].get("country_schema")}
-    return headline_message(rows, data, fcm_topic)
+    return headline_message(rows, data, fcm_topic, entry["label"])
 
 
 def build_combined_message(news, fcm_topic):
@@ -463,6 +475,44 @@ def build_combined_message(news, fcm_topic):
 
 def describe(message):
     return f"{message.notification_title} | {message.body.replace(chr(10), ' / ')}"
+
+
+# ---------------------------------------------------------------------------
+# Turns
+# ---------------------------------------------------------------------------
+
+def due_turns(state, labels, now):
+    """The topics whose turn it is this run: {label: (cycle key, turn number)}.
+
+    The branch for this clock hour, if its turn hasn't been used yet this hour,
+    and the topic for this half hour, likewise. A turn is used up once its push
+    goes out or it had nothing to send (mark_turns), so a second run in the
+    same half hour (a manual run) doesn't send the same topic again, but a
+    failed send is retried by the next run in that half hour.
+    """
+    cycle = state.setdefault("cycle", {})
+    seconds = int(now.timestamp())
+    due = {}
+
+    branches = [label for label in BRANCH_ORDER if label in labels]
+    hour = seconds // 3600
+    if branches and cycle.get("branch_hour") != hour:
+        due[branches[hour % len(branches)]] = ("branch_hour", hour)
+
+    topics = [label for label in TOPIC_ORDER if label in labels]
+    slot = seconds // 1800
+    if topics and cycle.get("topic_slot") != slot:
+        due[topics[slot % len(topics)]] = ("topic_slot", slot)
+    return due
+
+
+def mark_turns(state, due, news, delivered):
+    """Use up each due turn that sent its push or had nothing to send."""
+    sent_labels = {entry["label"] for fcm_topic, entry in news.items() if fcm_topic in delivered}
+    news_labels = {entry["label"] for entry in news.values()}
+    for label, (key, turn) in due.items():
+        if label in sent_labels or label not in news_labels:
+            state["cycle"][key] = turn
 
 
 # ---------------------------------------------------------------------------
@@ -540,6 +590,8 @@ def main():
     parser.add_argument("--probe", action="store_true", help="fetch one feed and print the response, then stop")
     parser.add_argument("--show-cache", action="store_true", help="print each feed's cached newest item, then stop")
     parser.add_argument("--only-topic", default=None, help="only check this topic (e.g. Executive)")
+    parser.add_argument("--all-topics", action="store_true",
+                        help="--live: send every topic with news now, instead of only the topics whose turn it is")
     parser.add_argument("--since-hours", type=float, default=None,
                         help="treat items created in the last N hours as new, even if seen (testing)")
     parser.add_argument("--max-age-days", type=float, default=DEFAULT_MAX_AGE_DAYS,
@@ -635,6 +687,18 @@ def main():
             continue
         news[fcm_topic] = {"label": topic, "rows": rows}
 
+    # Live runs send only the topics whose turn it is; the rest keep their new
+    # items (uncached) for their own turn.
+    rotating = (args.live and not args.token and not args.all_topics
+                and not args.only_topic and args.since_hours is None)
+    due = {}
+    if rotating:
+        due = due_turns(state, {feed["topic"] for feed in feeds}, now)
+        waiting = sorted(entry["label"] for entry in news.values() if entry["label"] not in due)
+        news = {fcm_topic: entry for fcm_topic, entry in news.items() if entry["label"] in due}
+        log.info("Turn: %s%s", ", ".join(sorted(due)) or "none (already sent this turn)",
+                 f"; waiting: {', '.join(waiting)}" if waiting else "")
+
     if args.dry_run:
         for fcm_topic, entry in news.items():
             print(f"{entry['label']} ({fcm_topic}): {len(entry['rows'])} new")
@@ -670,6 +734,8 @@ def main():
             if fcm_topic in delivered:
                 for feed_key, items in pending_cache[entry["label"]].items():
                     remember(state, feed_key, items)
+        if rotating:
+            mark_turns(state, due, news, delivered)
         save_state(state)
 
     log.info(

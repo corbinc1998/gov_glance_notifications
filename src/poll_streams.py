@@ -1,0 +1,272 @@
+"""Push a notification when a federal government stream goes live.
+
+Each run asks api2 which streams are live right now (/streams/place with no
+location, which is the national federal bodies only: the server can't know a
+reader's city). A stream that has just gone live gets ONE push, sent to the
+people who follow its branch or topic; while it stays live it never fires
+again. Once it has ended it is forgotten.
+
+Which branch and topic: stream_topics.classify(), keyword rules on the
+government, channel and stream names. "Senate Armed Services Committee" is
+Legislative and Defense, so the push goes to everyone following either (one
+push per phone, through an FCM condition). Streams that match neither are
+skipped. Continuous (24/7) streams are skipped too: they are always live, so
+"went live" means nothing for them.
+
+The push:
+
+    Defense: Live now - U.S. Senate Committee on Armed Services
+    Hearing to Receive Testimony on the Posture of the Department of the Navy
+
+Its data has type "stream" and the stream itself, so a tap opens the player
+in the app directly (PushNotificationRouter), not a topic page.
+
+These pushes are separate from the topic rotation in poll_api_feeds.py: a
+stream goes out on whichever run first sees it live.
+
+State: stream_state.json next to this script, the video ids already
+announced and still live. The first run only records what is live already,
+so turning this on doesn't announce every hearing in progress.
+
+    python poll_streams.py --list           # every live stream and its branch/topic; sends nothing
+    python poll_streams.py --dry-run        # show what would be sent; change nothing
+    python poll_streams.py                  # testing: pushes go to the test topic
+    python poll_streams.py --live           # real users
+    python poll_streams.py --live --token <FCM token>   # the live pushes, to one phone only
+
+Cron, every 10 minutes:
+
+    */10 * * * * cd /root/gov_glance_notifications/src && ../env/bin/python poll_streams.py --live >> streams.log 2>&1
+"""
+import argparse
+import fcntl
+import json
+import logging
+import os
+import sys
+from datetime import datetime, timezone
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
+from notify import InitFirebaseApp, SendFcmMessage
+from poll_api_feeds import SSL_CONTEXT, clip
+from push_topics import build_push_topic
+from send_notifications import TEST_TOPIC
+from stream_topics import classify, government_name
+
+log = logging.getLogger("poll_streams")
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE_PATH = os.path.join(HERE, "stream_state.json")
+
+API2_BASE = os.environ.get("API2_BASE", "https://api2.govglance.org").rstrip("/")
+STREAMS_LIMIT = 100        # live streams asked for; the endpoint doesn't page
+REQUEST_TIMEOUT = 20       # seconds
+TITLE_MAX = 110            # characters in the title before "..."
+BODY_MAX = 160             # characters of the stream title before "..."
+
+
+def fetch_live_streams():
+    """The streams live right now, federal only (no location sent)."""
+    url = f"{API2_BASE}/streams/place?{urlencode({'limit': STREAMS_LIMIT})}"
+    request = Request(url, headers={"Accept": "application/json", "User-Agent": "govglance-notifier"})
+    with urlopen(request, timeout=REQUEST_TIMEOUT, context=SSL_CONTEXT) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    section = (data or {}).get("live") or {}
+    rows = section.get("results") if isinstance(section, dict) else None
+    return [row for row in (rows or []) if isinstance(row, dict) and row.get("video_id")]
+
+
+def load_state():
+    try:
+        with open(STATE_PATH, encoding="utf-8") as handle:
+            state = json.load(handle)
+    except FileNotFoundError:
+        return None
+    state.setdefault("live", {})
+    return state
+
+
+def save_state(state):
+    tmp = f"{STATE_PATH}.tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=1)
+    os.replace(tmp, STATE_PATH)
+
+
+def fcm_target(labels, test_topic):
+    """(topic, condition) for the push: one FCM topic, or a condition over several.
+
+    A condition sends one push to a phone following any of the topics, so a
+    reader who follows both Legislative and Defense gets it once.
+    """
+    if test_topic:
+        return test_topic, None
+    topics = sorted({build_push_topic(label, "us") for label in labels if label} - {None})
+    if not topics:
+        return None, None
+    if len(topics) == 1:
+        return topics[0], None
+    return None, " || ".join(f"'{topic}' in topics" for topic in topics)
+
+
+def stream_data(stream, groups):
+    """FCM data: type "stream" and what the app's player needs (StreamPlayerModal)."""
+    channel = stream.get("channel") or {}
+    linked = channel.get("linked_from") or {}
+    values = {
+        "type": "stream",
+        "video_id": stream.get("video_id"),
+        "title": stream.get("title"),
+        "embed_url": stream.get("embed_url"),
+        "embeddable": "true" if stream.get("embeddable") else "false",
+        "watch_url": stream.get("watch_url"),
+        "status": stream.get("status") or "live",
+        "scope": stream.get("scope"),
+        "thumbnail": stream.get("thumbnail"),
+        "government": government_name(stream),
+        "channel_title": channel.get("title"),
+        "page": linked.get("page"),
+        "branch": groups.get("branch"),
+        "topic": groups.get("topic"),
+    }
+    return {key: "" if value is None else str(value) for key, value in values.items()}
+
+
+def build_stream_message(stream, groups, test_topic):
+    label = groups.get("topic") or groups.get("branch")
+    topic, condition = fcm_target([groups.get("branch"), groups.get("topic")], test_topic)
+    if not (topic or condition):
+        return None
+    who = government_name(stream) or "Government stream"
+    message = SendFcmMessage(
+        notification_title=clip(f"{label}: Live now - {who}", TITLE_MAX),
+        body=clip(stream.get("title") or "", BODY_MAX),
+        topic=topic,
+        condition=condition,
+        image=stream.get("thumbnail"),
+        data=stream_data(stream, groups),
+    )
+    return message
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Push a notification when a federal stream goes live.")
+    parser.add_argument("--live", action="store_true",
+                        help=f"send to the real topics (default: the test topic {TEST_TOPIC})")
+    parser.add_argument("--dry-run", action="store_true", help="show what would be sent; send and save nothing")
+    parser.add_argument("--token", default=None, help="send to this one device only; saves nothing")
+    parser.add_argument("--list", action="store_true",
+                        help="print every live stream with its branch and topic, then stop")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+
+    if args.list:
+        for stream in fetch_live_streams():
+            groups = classify(stream)
+            flag = " (continuous)" if stream.get("continuous") else ""
+            print(f"{str(groups['branch'] or '-'):<12} {str(groups['topic'] or '-'):<16} "
+                  f"{(government_name(stream) or '?')[:40]:<40} {clip(stream.get('title'), 70)}{flag}")
+        return 0
+
+    lock = open(f"{STATE_PATH}.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log.warning("Another run is in progress; exiting")
+        return 0
+
+    try:
+        live = fetch_live_streams()
+    except Exception as error:  # network or API failure: try again next run
+        log.error("Could not fetch live streams: %s", error)
+        return 1
+
+    state = load_state()
+    first_run = state is None
+    if first_run:
+        state = {"live": {}}
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    live_ids = {stream["video_id"] for stream in live}
+
+    # Streams that have ended are forgotten, so the state only holds what is
+    # live and already announced.
+    ended = [video_id for video_id in state["live"] if video_id not in live_ids]
+    for video_id in ended:
+        state["live"].pop(video_id, None)
+
+    test_topic = None if args.live else TEST_TOPIC
+    counts = {"sent": 0, "already": 0, "skipped": 0, "failed": 0}
+    initialized = False
+    firebase_ready = False
+
+    for stream in live:
+        video_id = stream["video_id"]
+        if video_id in state["live"]:
+            counts["already"] += 1  # still live and already announced: don't fire again
+            continue
+        if stream.get("continuous"):
+            counts["skipped"] += 1
+            continue
+        groups = classify(stream)
+        if not (groups["branch"] or groups["topic"]):
+            log.debug("No branch or topic for %r (%s); skipping", stream.get("title"), government_name(stream))
+            counts["skipped"] += 1
+            continue
+
+        record = {"title": stream.get("title"), "announced_at": now, **groups}
+        if first_run and not args.token:
+            # Turning this on mustn't announce every hearing already in progress.
+            if not args.dry_run:
+                state["live"][video_id] = record
+            initialized = True
+            continue
+
+        message = build_stream_message(stream, groups, test_topic)
+        if message is None:
+            counts["skipped"] += 1
+            continue
+        target = message.topic or message.condition
+        if args.dry_run:
+            print(f"  {target} <- {message.notification_title} | {message.body}")
+            continue
+        if args.token:
+            message.token = args.token
+        if not firebase_ready:
+            InitFirebaseApp()
+            firebase_ready = True
+        if message.send_notification(raise_on_error=False):
+            log.info("Sent to %s: %s | %s", target, message.notification_title, message.body)
+            counts["sent"] += 1
+            if not args.token:
+                state["live"][video_id] = record
+        else:
+            log.error("Send to %s failed; it will be retried next run", target)
+            counts["failed"] += 1
+
+    if not args.dry_run and not args.token:
+        save_state(state)
+
+    if initialized:
+        log.info("First run: recorded %d live stream(s) without announcing them", len(state["live"]))
+    log.info(
+        "%d live stream(s): %d sent, %d already announced, %d skipped (continuous or no topic), "
+        "%d failed, %d ended%s",
+        len(live), counts["sent"], counts["already"], counts["skipped"], counts["failed"], len(ended),
+        " (dry run)" if args.dry_run else "",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
