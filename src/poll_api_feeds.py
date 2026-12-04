@@ -629,7 +629,7 @@ def main():
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         fetched = list(pool.map(fetch_feed, feeds))
 
-    # topic -> {(table, id): (feed, item)}; new items per feed, cached once their topic sends.
+    # (topic, schema) -> {(table, id): (feed, item)}; new items per feed, cached once their push sends.
     pending = defaultdict(dict)
     pending_cache = defaultdict(lambda: defaultdict(list))
     counts = {"failed": 0, "initialized": 0, "too_old": 0}
@@ -656,16 +656,20 @@ def main():
         if not args.dry_run:
             remember(state, feed["key"], [item for item in items if item_id(item) not in new_ids])
         for item in new:
-            pending_cache[feed["topic"]][feed["key"]].append(item)
+            group = (feed["topic"], feed.get("schema") or "united_states_of_america")
+            pending_cache[group][feed["key"]].append(item)
             key = (feed["table"], item_id(item))
-            current = pending[feed["topic"]].get(key)
+            current = pending[group].get(key)
             # The most specific feed (most filters) names the item.
             if current is None or len(feed.get("filters", [])) > len(current[0].get("filters", [])):
-                pending[feed["topic"]][key] = (feed, item)
+                pending[group][key] = (feed, item)
 
     # Rows per topic, newest first, keyed by the FCM topic the topic maps to.
     news = {}
-    for topic, entries in sorted(pending.items()):
+    # One group per topic and country: Canada's Legislative items go to
+    # v2-CanadaLegislativeNews, never into the US push.
+    for group, entries in sorted(pending.items()):
+        topic = group[0]
         rows = []
         for (table, identifier), (feed, item) in entries.items():
             rows.append({
@@ -685,7 +689,7 @@ def main():
         if not fcm_topic:
             log.warning("No FCM topic for %r; skipping", topic)
             continue
-        news[fcm_topic] = {"label": topic, "rows": rows}
+        news[fcm_topic] = {"label": topic, "group": group, "rows": rows}
 
     # Live runs send only the topics whose turn it is; the rest keep their new
     # items (uncached) for their own turn.
@@ -732,7 +736,7 @@ def main():
     if not args.dry_run and not args.token:
         for fcm_topic, entry in news.items():
             if fcm_topic in delivered:
-                for feed_key, items in pending_cache[entry["label"]].items():
+                for feed_key, items in pending_cache[entry["group"]].items():
                     remember(state, feed_key, items)
         if rotating:
             mark_turns(state, due, news, delivered)
