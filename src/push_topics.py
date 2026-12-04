@@ -76,3 +76,20 @@ def build_push_topic(branch, country="us"):
         return None
     name = BRANCH_TOPICS.get((branch or "").strip().lower(), DEFAULT_TOPIC)
     return f"{TOPIC_VERSION}{COUNTRY_PREFIXES[code]}{name}"
+
+
+# Flag letters per country: GB for the UK, as the flag's region code.
+FLAG_REGIONS = {"us": "US", "ca": "CA", "mx": "MX", "uk": "GB"}
+
+
+def country_flag(country="us"):
+    """The country's flag, for a push title, or "" for a country without one.
+
+    Built from the two regional indicator letters (the same way the app's
+    dashboard builds its tab flags), so no emoji is written in the source.
+    """
+    code = country_code(country)
+    region = FLAG_REGIONS.get(code or "")
+    if not region:
+        return ""
+    return "".join(chr(0x1F1E6 + ord(letter) - ord("A")) for letter in region)

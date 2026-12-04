@@ -20,7 +20,7 @@ live for 12 hours or more (is_continuous).
 
 The push:
 
-    Defense: Live now - U.S. Senate Committee on Armed Services
+    [US flag] Defense: Live now - U.S. Senate Committee on Armed Services
     Hearing to Receive Testimony on the Posture of the Department of the Navy
 
 Its data has type "stream" and the stream itself, so a tap opens the player
@@ -69,7 +69,7 @@ except ImportError:
 
 from notify import InitFirebaseApp, SendFcmMessage
 from poll_api_feeds import SSL_CONTEXT, clip
-from push_topics import build_push_topic
+from push_topics import build_push_topic, country_flag
 from send_notifications import TEST_TOPIC
 from stream_topics import classify, government_name
 
@@ -172,7 +172,8 @@ def build_stream_message(stream, groups, test_topic):
         return None
     who = government_name(stream) or "Government stream"
     message = SendFcmMessage(
-        notification_title=clip(f"{label}: Live now - {who}", TITLE_MAX),
+        # Federal streams only, so always the US flag.
+        notification_title=clip(f"{country_flag('us')} {label}: Live now - {who}", TITLE_MAX),
         body=clip(stream.get("title") or "", BODY_MAX),
         topic=topic,
         condition=condition,

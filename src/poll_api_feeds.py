@@ -85,7 +85,7 @@ except ImportError:
     pass
 
 from notify import MAX_PAYLOAD_SIZE, InitFirebaseApp, SendFcmMessage
-from push_topics import build_push_topic
+from push_topics import build_push_topic, country_flag
 from send_notifications import TEST_TOPIC, build_message, to_data_value
 
 log = logging.getLogger("poll_api_feeds")
@@ -112,10 +112,11 @@ LATE_GRACE = timedelta(days=1)          # how far behind the cached newest an it
 REQUEST_TIMEOUT = 20       # seconds
 WORKERS = 8                # feeds fetched at once
 
-# Messages are titled "<Topic>: <newest headline>". The body is that item's
-# source, and how many more items the push covers:
+# Messages are titled "<flag> <Topic>: <newest headline>", the flag being the
+# country the items are from. The body is that item's source, and how many
+# more items the push covers:
 #
-#     Legislative: HR. 2347 - Bipartisan American Affordability and Jobs Act
+#     [US flag] Legislative: HR. 2347 - Bipartisan American Affordability and Jobs Act
 #     Bills
 #     +10 more updates
 TITLE_MAX = 110            # characters in the title before "..."
@@ -392,12 +393,15 @@ def more_line(count):
 def headline_text(rows, label=None):
     """(title, body) for a push covering `rows`, newest first.
 
-    Title: "<label>: <newest headline>" (the headline alone without a label).
+    Title: "<flag> <label>: <newest headline>" (no label: the flag and headline).
+    The flag is the country of the newest item.
     Body: the newest item's source, then "+N more updates" for the rest.
     """
     lead = rows[0]
     headline = " ".join(str(lead.get("title") or "").split()) or "Gov Glance"
-    title = clip(f"{label}: {headline}" if label else headline, TITLE_MAX)
+    flag = country_flag(lead.get("country_schema"))
+    title = f"{label}: {headline}" if label else headline
+    title = clip(f"{flag} {title}" if flag else title, TITLE_MAX)
     lines = [lead.get("collection_name") or "Gov Glance"]
     if len(rows) > 1:
         lines.append(more_line(len(rows) - 1))
