@@ -15,11 +15,12 @@ feeds give only a date, so a strict "not older than newest" rule held back
 every item dated today once one dated tomorrow had been cached.
 
 Each topic with new items gets one push on its FCM topic ("v2-ExecutiveNews",
-"v2-CanadaJusticeNews", ...), titled with the topic and its newest headline:
+"v2-CanadaJusticeNews", ...), titled with the country's flag, the topic and
+its newest headline. The body starts reading that item's description, or
+names its source when it has none:
 
-    Judicial: 26-6236 - Chillicothe Manor I, LLC v. Venneman
+    [US flag] Judicial: 26-6236 - Chillicothe Manor I, LLC v. Venneman
     District Court, Southern District of Ohio
-    +3 more updates
 
 Topics take turns (--live only), so a phone gets at most one topic push per
 run, in two rotations:
@@ -64,6 +65,7 @@ FEED_API_KEY, else REACT_APP_API_KEY, else GOV_GLANCE_API_KEY.
 """
 import argparse
 import fcntl
+import html
 import json
 import logging
 import os
@@ -113,13 +115,13 @@ REQUEST_TIMEOUT = 20       # seconds
 WORKERS = 8                # feeds fetched at once
 
 # Messages are titled "<flag> <Topic>: <newest headline>", the flag being the
-# country the items are from. The body is that item's source, and how many
-# more items the push covers:
+# country the items are from. The body is the start of that item's own
+# description (its source name when it has none):
 #
 #     [US flag] Legislative: HR. 2347 - Bipartisan American Affordability and Jobs Act
-#     Bills
-#     +10 more updates
+#     To amend the Internal Revenue Code of 1986 to expand the child tax credit...
 TITLE_MAX = 110            # characters in the title before "..."
+BODY_MAX = 178             # characters of the description before "..."
 
 # Turns (see the module docstring). Labels as in notification-feeds.json.
 # Topics missing from the feed list are left out of the rotation.
@@ -240,6 +242,27 @@ def item_title(item):
     for key in ("status_title", "title", "name"):
         if item.get(key):
             return str(item[key]).strip()
+    return None
+
+
+# Fields that may hold an item's description, in the order they are tried.
+DESCRIPTION_FIELDS = ("description", "summary", "abstract", "snippet", "content", "body", "text")
+HTML_TAG = re.compile(r"<[^>]+>")
+
+
+def item_description(item):
+    """The item's description as plain text (tags and extra spaces removed), or None.
+
+    Ignored when it only repeats the title, so the body never echoes the headline.
+    """
+    title = (item_title(item) or "").strip().lower()
+    for key in DESCRIPTION_FIELDS:
+        value = item.get(key)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        text = " ".join(html.unescape(HTML_TAG.sub(" ", value)).split())
+        if text and text.lower() != title:
+            return text
     return None
 
 
@@ -386,26 +409,20 @@ def clip(text, limit):
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
 
-def more_line(count):
-    return f"+{count} more update{'s' if count != 1 else ''}"
-
-
 def headline_text(rows, label=None):
     """(title, body) for a push covering `rows`, newest first.
 
     Title: "<flag> <label>: <newest headline>" (no label: the flag and headline).
     The flag is the country of the newest item.
-    Body: the newest item's source, then "+N more updates" for the rest.
+    Body: the start of the newest item's description, else its source name.
     """
     lead = rows[0]
     headline = " ".join(str(lead.get("title") or "").split()) or "Gov Glance"
     flag = country_flag(lead.get("country_schema"))
     title = f"{label}: {headline}" if label else headline
     title = clip(f"{flag} {title}" if flag else title, TITLE_MAX)
-    lines = [lead.get("collection_name") or "Gov Glance"]
-    if len(rows) > 1:
-        lines.append(more_line(len(rows) - 1))
-    return title, "\n".join(lines)
+    body = lead.get("description") or lead.get("collection_name") or "Gov Glance"
+    return title, clip(body, BODY_MAX)
 
 
 def preview_of(rows):
@@ -537,6 +554,9 @@ def probe(feeds):
         return 1
     items = items_from(body)
     print(f"Items: {'none found' if items is None else len(items)}")
+    if items:
+        print(f"Fields: {', '.join(sorted(items[0]))}")
+        print(f"Description used in pushes: {item_description(items[0]) or '(none; the source name is used)'}")
     print(json.dumps(items[0] if items else body, indent=2, default=str)[:1500])
     return 0 if items else 1
 
@@ -680,6 +700,7 @@ def main():
                 "id": identifier,
                 "topic": topic,
                 "title": item_title(item),
+                "description": item_description(item),
                 "table_id": identifier,
                 "table_source_name": table,
                 "country_schema": feed.get("schema") or "united_states_of_america",
