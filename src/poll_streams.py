@@ -4,7 +4,10 @@ Each run asks api2 which streams are live right now (/streams/place with no
 location, which is the national federal bodies only: the server can't know a
 reader's city). A stream that has just gone live gets ONE push, sent to the
 people who follow its branch or topic; while it stays live it never fires
-again. Once it has ended it is forgotten.
+again. A stream that drops out of the live list is remembered for
+FORGET_AFTER (2 hours) before it is forgotten, so a brief gap in the API's
+answer doesn't announce a still-running hearing a second time. A new
+broadcast has a new video id, so it always gets its own push.
 
 Which branch and topic: stream_topics.classify(), keyword rules on the
 government, channel and stream names. "Senate Armed Services Committee" is
@@ -34,9 +37,13 @@ so turning this on doesn't announce every hearing in progress.
     python poll_streams.py --live           # real users
     python poll_streams.py --live --token <FCM token>   # the live pushes, to one phone only
 
-Cron, every 10 minutes:
+Cron, every 2 minutes (api2 re-checks stream status every 2 minutes, so a
+new stream is caught as soon as it can be seen):
 
-    */10 * * * * cd /root/gov_glance_notifications/src && ../env/bin/python poll_streams.py --live >> streams.log 2>&1
+    */2 * * * * cd /root/gov_glance_notifications/src && ../env/bin/python poll_streams.py --live >> streams.log 2>&1
+
+A run with nothing new logs nothing, so streams.log only grows when a stream
+is announced, a send fails, or the API can't be reached.
 """
 import argparse
 import fcntl
@@ -44,7 +51,7 @@ import json
 import logging
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -71,6 +78,7 @@ STREAMS_LIMIT = 100        # live streams asked for; the endpoint doesn't page
 REQUEST_TIMEOUT = 20       # seconds
 TITLE_MAX = 110            # characters in the title before "..."
 BODY_MAX = 160             # characters of the stream title before "..."
+FORGET_AFTER = timedelta(hours=2)  # how long an announced stream is remembered after it stops showing as live
 
 
 def fetch_live_streams():
@@ -196,14 +204,27 @@ def main():
     first_run = state is None
     if first_run:
         state = {"live": {}}
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    now_time = datetime.now(timezone.utc)
+    now = now_time.isoformat(timespec="seconds")
     live_ids = {stream["video_id"] for stream in live}
 
-    # Streams that have ended are forgotten, so the state only holds what is
-    # live and already announced.
-    ended = [video_id for video_id in state["live"] if video_id not in live_ids]
-    for video_id in ended:
-        state["live"].pop(video_id, None)
+    # An announced stream that is live again is marked as seen; one that has
+    # dropped out of the list is kept for FORGET_AFTER, then forgotten. Keeping
+    # it a while means a stream missing from one answer isn't announced again
+    # when it comes back.
+    ended = []
+    for video_id, record in list(state["live"].items()):
+        if video_id in live_ids:
+            record.pop("gone_since", None)
+            continue
+        gone_since = record.setdefault("gone_since", now)
+        try:
+            gone_time = datetime.fromisoformat(gone_since)
+        except ValueError:
+            gone_time = now_time
+        if now_time - gone_time >= FORGET_AFTER:
+            state["live"].pop(video_id, None)
+            ended.append(video_id)
 
     test_topic = None if args.live else TEST_TOPIC
     counts = {"sent": 0, "already": 0, "skipped": 0, "failed": 0}
@@ -259,9 +280,11 @@ def main():
 
     if initialized:
         log.info("First run: recorded %d live stream(s) without announcing them", len(state["live"]))
+    elif not (counts["sent"] or counts["failed"] or args.dry_run or args.verbose or args.token):
+        return 0  # nothing new: keep streams.log quiet at a 2-minute cadence
     log.info(
         "%d live stream(s): %d sent, %d already announced, %d skipped (continuous or no topic), "
-        "%d failed, %d ended%s",
+        "%d failed, %d forgotten%s",
         len(live), counts["sent"], counts["already"], counts["skipped"], counts["failed"], len(ended),
         " (dry run)" if args.dry_run else "",
     )
