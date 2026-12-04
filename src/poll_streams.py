@@ -38,6 +38,8 @@ so turning this on doesn't announce every hearing in progress.
     python poll_streams.py                  # testing: pushes go to the test topic
     python poll_streams.py --live           # real users
     python poll_streams.py --live --token <FCM token>   # the live pushes, to one phone only
+    python poll_streams.py --force <video id>          # testing: push this live stream to the test
+                                                       # topic now, even a 24/7 one; saves nothing
 
 Cron, every 2 minutes (api2 re-checks stream status every 2 minutes, so a
 new stream is caught as soon as it can be seen):
@@ -186,6 +188,9 @@ def main():
                         help=f"send to the real topics (default: the test topic {TEST_TOPIC})")
     parser.add_argument("--dry-run", action="store_true", help="show what would be sent; send and save nothing")
     parser.add_argument("--token", default=None, help="send to this one device only; saves nothing")
+    parser.add_argument("--force", default=None, metavar="VIDEO_ID",
+                        help="testing: push this live stream now (to the test topic, or --token), "
+                             "even if continuous or already announced; saves nothing")
     parser.add_argument("--list", action="store_true",
                         help="print every live stream with its branch and topic, then stop")
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -198,9 +203,27 @@ def main():
         for stream in fetch_live_streams():
             groups = classify(stream)
             flag = " (continuous, skipped)" if is_continuous(stream) else ""
-            print(f"{str(groups['branch'] or '-'):<12} {str(groups['topic'] or '-'):<16} "
+            print(f"{stream['video_id']:<12} {str(groups['branch'] or '-'):<12} {str(groups['topic'] or '-'):<16} "
                   f"{(government_name(stream) or '?')[:40]:<40} {clip(stream.get('title'), 70)}{flag}")
         return 0
+
+    if args.force:
+        stream = next((row for row in fetch_live_streams() if row["video_id"] == args.force), None)
+        if stream is None:
+            log.error("%s isn't live right now; pick one from --list", args.force)
+            return 1
+        groups = classify(stream)
+        if not (groups["branch"] or groups["topic"]):
+            groups = {"branch": "Executive", "topic": None}  # testing only: any label will do
+        message = build_stream_message(stream, groups, None if args.live else TEST_TOPIC)
+        if args.token:
+            message.token = args.token
+        InitFirebaseApp()
+        if message.send_notification(raise_on_error=False):
+            log.info("Forced to %s: %s | %s", args.token and "device" or message.topic or message.condition,
+                     message.notification_title, message.body)
+            return 0
+        return 1
 
     lock = open(f"{STATE_PATH}.lock", "w")
     try:
